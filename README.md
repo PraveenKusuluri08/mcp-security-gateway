@@ -1,13 +1,42 @@
-# AI Field Developer / Solutions Engineer Assessment
+# MCP Security Gateway
 
-Python 3.12 solutions for all four tasks. Each one runs on its own and ships with mock upstreams and tests.
+**Security and reliability layers for AI agents and LLM apps: a validated MCP server, a role-based MCP gateway, a streaming PII guardrail, and a rate-limited model router with failover.**
 
-| Task | What | Entry point | Tests |
+AI agents call tools over the Model Context Protocol (MCP) and send prompts to LLM providers. This project puts guards on both paths:
+
+```
+                    ┌──────────────────────────┐      ┌────────────────────┐
+ Agent / MCP client │  MCP security gateway    │─────▶│  MCP server        │
+ ──── JWT ─────────▶│  auth → authorize → fwd  │      │  strict validation │
+                    └──────────────────────────┘      └────────────────────┘
+
+                    ┌──────────────────────────┐      ┌────────────────────┐
+ App / chat client  │  PII guardrail (stream)  │─────▶│  LLM router        │──▶ primary model
+ ── API key ───────▶│  redacts email/SSN/cards │      │  rate limit +      │──▶ fallback model
+                    └──────────────────────────┘      │  failover          │
+                                                      └────────────────────┘
+```
+
+The components are independent; to chain them as drawn, point the guardrail's `UPSTREAM_BASE_URL` at the router.
+
+Python 3.12, async FastAPI + httpx services, the official `mcp` SDK and Pydantic v2. Each component runs on its own, ships with mock upstreams so it works offline, and has its own pytest suite.
+
+## Components
+
+| Component | What it does | Entry point | Tests |
 |---|---|---|---|
-| 1 | MCP server, strict validation, stdio | `task1_mcp_server/server.py` | `tests/test_task1_mcp_server.py` |
-| 2 | MCP security gateway (JWT role auth, tool filtering) | `task2_mcp_gateway/gateway.py` | `tests/test_task2_mcp_gateway.py` |
-| 3 | LLM gateway, streaming PII redaction | `task3_llm_guardrail/gateway.py` | `tests/test_task3_guardrail.py` |
-| 4 | Token rate limiter (SQLite) + model failover router | `task4_router/app.py` | `tests/test_task4_router.py` |
+| MCP server | Customer-support tools with strict input validation over stdio | `task1_mcp_server/server.py` | `tests/test_task1_mcp_server.py` |
+| MCP security gateway | JWT role auth in front of any MCP server; blocks admin tools for non-admins | `task2_mcp_gateway/gateway.py` | `tests/test_task2_mcp_gateway.py` |
+| Streaming PII guardrail | OpenAI-compatible proxy that redacts PII from streamed responses without delaying the first token | `task3_llm_guardrail/gateway.py` | `tests/test_task3_guardrail.py` |
+| Rate limiter + model router | Per-tenant token limits in SQLite, primary → fallback model failover | `task4_router/app.py` | `tests/test_task4_router.py` |
+
+## Highlights
+
+- **Fails closed.** Unknown tools, bad tokens, malformed JSON-RPC and missing fields are rejected before anything reaches a downstream server.
+- **No secret leakage.** Validation errors never echo input values; upstream errors, stack traces and keys go to logs only; client tokens are not forwarded downstream.
+- **Streaming-safe redaction.** Output is identical for any chunking of the stream, checked by property tests and 5,000 random fuzz cases.
+- **Atomic rate limiting.** One SQLite transaction per admission, verified by a 64-thread race across 4 connections.
+- **Real failover.** Timeouts cancel the in-flight request, so a late primary response can never race the fallback.
 
 ## Setup
 
@@ -19,7 +48,7 @@ python3 -m venv .venv
 
 ---
 
-## Task 1: MCP server (`task1_mcp_server/`)
+## MCP server (`task1_mcp_server/`)
 
 Tools: `get_customer_record(customer_id)` and `trigger_refund(customer_id, amount, reason)`. Built on the official `mcp` SDK (low-level `Server`), with Pydantic v2 models.
 
@@ -48,11 +77,11 @@ Claude Desktop / any MCP client config:
 
 Business failures (unknown customer, refund over the refundable balance) are *tool execution* errors (`isError: true`), not protocol errors, per the spec.
 
-*Assumption:* `CUST-XXXXX` means five digits.
+Customer IDs use the format `CUST-` plus five digits.
 
 ---
 
-## Task 2: MCP security gateway (`task2_mcp_gateway/`)
+## MCP security gateway (`task2_mcp_gateway/`)
 
 ```bash
 .venv/bin/python -m task2_mcp_gateway.mock_downstream                     # :9001
@@ -74,7 +103,7 @@ JSON-RPC level denials return HTTP 200 (the transport worked, the call was refus
 
 ---
 
-## Task 3: Streaming PII guardrail (`task3_llm_guardrail/`)
+## Streaming PII guardrail (`task3_llm_guardrail/`)
 
 ```bash
 .venv/bin/python -m task3_llm_guardrail.mock_provider                     # :9101 (echoes the prompt in tiny chunks)
@@ -99,7 +128,7 @@ Point `UPSTREAM_BASE_URL` / `UPSTREAM_API_KEY` at any OpenAI-compatible provider
 
 ---
 
-## Task 4: Rate limiter + fallback router (`task4_router/`)
+## Rate limiter + model router (`task4_router/`)
 
 ```bash
 .venv/bin/python -m task4_router.mock_providers primary 9201 &
